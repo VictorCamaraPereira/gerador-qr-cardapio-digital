@@ -1,29 +1,91 @@
-// Conta local do restaurante + dados isolados por usuário.
-//
-// Sem backend/serviço externo: contas e dados vivem no navegador
-// (localStorage), cada restaurante no seu namespace. Senha só como
-// hash PBKDF2-HMAC-SHA256 com salt (WebCrypto) — nunca texto puro.
-//
-// Limite honesto: auth 100% no navegador organiza e separa as contas
-// neste aparelho, mas não é segurança de verdade contra quem tem
-// acesso físico/devtools ao navegador. Pra produção, isso pede backend.
+// Conta do restaurante + cardápio/pedido/QR — agora no servidor
+// (banco em Blob privado), sincronizando entre aparelhos. Cada conta
+// tem o próprio cardápio; o navegador só guarda o cookie da sessão.
+// Cliente da API do banco (Blob privado no servidor — ver api/banco.ts
+// ou lib/banco.ts). Conta, sessão e dados por conta moram no servidor
+// e sincronizam entre aparelhos; o navegador só guarda o cookie
+// HttpOnly da sessão (nem o JS lê) e, no máximo, preferência/rascunho
+// no localStorage.
 
-import { PRATOS, RESTAURANTE, type ItemPedido, type Prato } from "./cardapio";
+export interface RespostaApi<T> {
+  ok: boolean;
+  status: number;
+  corpo: T & { erros?: string[] };
+}
+
+export async function chamarApi<T>(
+  rota: string,
+  metodo: string,
+  corpo?: unknown,
+): Promise<RespostaApi<T>> {
+  const resposta = await fetch(`/api/${rota}`, {
+    method: metodo,
+    credentials: "same-origin",
+    headers: corpo === undefined ? undefined : { "Content-Type": "application/json" },
+    body: corpo === undefined ? undefined : JSON.stringify(corpo),
+  });
+  let dados: T & { erros?: string[] };
+  try {
+    dados = (await resposta.json()) as T & { erros?: string[] };
+  } catch {
+    dados = { erros: ["Resposta estranha do servidor. Tenta de novo, mano."] } as T & { erros?: string[] };
+  }
+  return { ok: resposta.ok, status: resposta.status, corpo: dados };
+}
+
+const ERRO_REDE = "Sem conexão com o servidor. Confere a internet e tenta de novo, mano.";
+
+/** Dados da conta logada no banco (null = conta nova, ainda sem dados). */
+export async function buscarDados<T>(): Promise<T | null> {
+  const { ok, corpo } = await chamarApi<{ dados: T | null }>("dados", "GET");
+  if (!ok) throw new Error(corpo.erros?.[0] ?? ERRO_REDE);
+  return corpo.dados;
+}
+
+/** Grava os dados da conta logada no banco (sincroniza entre aparelhos). */
+export async function salvarDadosRemotos(dados: unknown): Promise<void> {
+  const { ok, corpo } = await chamarApi<{ ok: boolean }>("dados", "PUT", { dados });
+  if (!ok) throw new Error(corpo.erros?.[0] ?? ERRO_REDE);
+}
+
+// Salvamento com debounce: digitar/mexer não vira uma gravação por
+// tecla; flushSalvarDados() garante o envio antes de sair da conta.
+let timerSalvar: ReturnType<typeof setTimeout> | null = null;
+let dadosPendentes: unknown;
+let temPendente = false;
+let ultimoErroSalvar: Error | null = null;
+
+export function agendarSalvarDados(dados: unknown): void {
+  dadosPendentes = dados;
+  temPendente = true;
+  if (timerSalvar) clearTimeout(timerSalvar);
+  timerSalvar = setTimeout(() => { void flushSalvarDados().catch(() => {}); }, 600);
+}
+
+export async function flushSalvarDados(): Promise<void> {
+  if (timerSalvar) { clearTimeout(timerSalvar); timerSalvar = null; }
+  if (!temPendente) {
+    if (ultimoErroSalvar) { const e = ultimoErroSalvar; ultimoErroSalvar = null; throw e; }
+    return;
+  }
+  const dados = dadosPendentes;
+  temPendente = false;
+  dadosPendentes = undefined;
+  try {
+    await salvarDadosRemotos(dados);
+    ultimoErroSalvar = null;
+  } catch (e) {
+    ultimoErroSalvar = e instanceof Error ? e : new Error(ERRO_REDE);
+    throw ultimoErroSalvar;
+  }
+}
+
+import { PRATOS, RESTAURANTE, desserializarPedido, mesaSaneada, type ItemPedido, type Prato } from "./cardapio";
 
 export interface StorageLike {
   getItem(chave: string): string | null;
   setItem(chave: string, valor: string): void;
   removeItem(chave: string): void;
-}
-
-export interface Conta {
-  id: string;
-  nomeRestaurante: string;
-  email: string;
-  salt: string; // base64
-  hash: string; // base64 (PBKDF2 da senha — nunca a senha)
-  iteracoes: number;
-  criadaEm: string;
 }
 
 export interface UsuarioPublico {
@@ -42,80 +104,26 @@ export interface DadosRestaurante {
   pessoas: number;
 }
 
-const CHAVE_CONTAS = "sabor-brasa-contas-v1";
-const CHAVE_SESSAO = "sabor-brasa-sessao-v1";
-const CHAVE_PEDIDO_LEGADO = "sabor-brasa-pedido-demo";
-const ITERACOES = 210_000;
-const DURACAO_SESSAO_MS = 7 * 24 * 60 * 60 * 1000;
-
-const chaveDados = (usuarioId: string) => `sabor-brasa-dados-v1:${usuarioId}`;
-
-function paraBase64(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes));
-}
-
-function deBase64(texto: string): Uint8Array {
-  return Uint8Array.from(atob(texto), (c) => c.charCodeAt(0));
-}
-
-async function derivar(senha: string, salt: Uint8Array, iteracoes: number): Promise<Uint8Array> {
-  const chave = await crypto.subtle.importKey(
-    "raw", new TextEncoder().encode(senha), "PBKDF2", false, ["deriveBits"],
-  );
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt: salt as BufferSource, iterations: iteracoes },
-    chave, 256,
-  );
-  return new Uint8Array(bits);
-}
-
-async function hashToken(token: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-  return paraBase64(new Uint8Array(digest));
-}
-
-function comparacaoConstante(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-
-function novoId(): string {
-  return paraBase64(crypto.getRandomValues(new Uint8Array(12)))
-    .replace(/[+/=]/g, "").slice(0, 16);
-}
-
-function lerContas(storage: StorageLike): Conta[] {
-  try {
-    const dados = JSON.parse(storage.getItem(CHAVE_CONTAS) ?? "[]") as unknown;
-    return Array.isArray(dados) ? (dados as Conta[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function salvarContas(storage: StorageLike, contas: Conta[]): void {
-  storage.setItem(CHAVE_CONTAS, JSON.stringify(contas));
-}
-
 export function emailValido(email: string): boolean {
   return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email.trim().toLowerCase());
 }
 
-async function abrirSessao(storage: StorageLike, conta: Conta): Promise<UsuarioPublico> {
-  const token = paraBase64(crypto.getRandomValues(new Uint8Array(32)));
-  storage.setItem(CHAVE_SESSAO, JSON.stringify({
-    usuarioId: conta.id,
-    token,
-    tokenHash: await hashToken(token),
-    expiraEm: Date.now() + DURACAO_SESSAO_MS,
-  }));
-  return { id: conta.id, nomeRestaurante: conta.nomeRestaurante, email: conta.email };
+interface UsuarioApi { id: string; nome: string; email: string }
+const paraPublico = (u: UsuarioApi): UsuarioPublico => ({ id: u.id, nomeRestaurante: u.nome, email: u.email });
+
+async function pedirConta(rota: string, corpo: unknown): Promise<UsuarioPublico> {
+  let resposta;
+  try {
+    resposta = await chamarApi<{ usuario: UsuarioApi }>(rota, "POST", corpo);
+  } catch {
+    throw new Error("Sem conexão com o servidor. Confere a internet e tenta de novo, mano.");
+  }
+  if (!resposta.ok) throw new Error(resposta.corpo.erros?.[0] ?? "Não deu pra entrar.");
+  return paraPublico(resposta.corpo.usuario);
 }
 
+/** Cria a conta do restaurante no servidor e já entra logado. */
 export async function registrarConta(
-  storage: StorageLike,
   nomeRestaurante: string,
   email: string,
   senha: string,
@@ -126,80 +134,66 @@ export async function registrarConta(
     throw new Error("Informe o nome do restaurante (2 a 80 caracteres).");
   }
   if (!emailValido(email)) throw new Error("E-mail inválido.");
-  if (senha.length < 8 || senha.length > 256) {
+  if (senha.length < 8 || senha.length > 128) {
     throw new Error("Senha precisa de pelo menos 8 caracteres.");
   }
-  const contas = lerContas(storage);
-  if (contas.some((c) => c.email === email)) {
-    throw new Error("Esse e-mail já tem conta — faz login, mano.");
-  }
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const conta: Conta = {
-    id: novoId(),
-    nomeRestaurante,
-    email,
-    salt: paraBase64(salt),
-    hash: paraBase64(await derivar(senha, salt, ITERACOES)),
-    iteracoes: ITERACOES,
-    criadaEm: new Date().toISOString(),
-  };
-  contas.push(conta);
-  salvarContas(storage, contas);
-  // Conta nova nasce com cópia própria do cardápio de exemplo; a 1ª
-  // conta ainda adota o pedido antigo (de antes do auth), se existir.
-  const dados = dadosIniciais(nomeRestaurante);
-  if (contas.length === 1) {
-    const legado = storage.getItem(CHAVE_PEDIDO_LEGADO);
-    if (legado) {
-      try {
-        const pedido = JSON.parse(legado) as ItemPedido[];
-        if (Array.isArray(pedido)) dados.pedido = pedido;
-      } catch { /* pedido legado quebrado: ignora */ }
-      storage.removeItem(CHAVE_PEDIDO_LEGADO);
-    }
-  }
-  salvarDados(storage, conta.id, dados);
-  return abrirSessao(storage, conta);
+  return pedirConta("auth/cadastro", { nome: nomeRestaurante, email, senha });
 }
 
-export async function entrarConta(
-  storage: StorageLike,
-  email: string,
-  senha: string,
-): Promise<UsuarioPublico> {
-  email = email.trim().toLowerCase();
-  const conta = lerContas(storage).find((c) => c.email === email);
-  if (!conta) {
-    // Gasta o mesmo tempo do PBKDF2: não entrega se a conta existe.
-    await derivar(senha, new Uint8Array(16), ITERACOES);
-    throw new Error("E-mail ou senha incorretos.");
-  }
-  const derivado = await derivar(senha, deBase64(conta.salt), conta.iteracoes);
-  if (!comparacaoConstante(derivado, deBase64(conta.hash))) {
-    throw new Error("E-mail ou senha incorretos.");
-  }
-  return abrirSessao(storage, conta);
+/** Login no servidor. Erro genérico: não entrega se o e-mail existe. */
+export async function entrarConta(email: string, senha: string): Promise<UsuarioPublico> {
+  return pedirConta("auth/login", { email: email.trim().toLowerCase(), senha });
 }
 
-export async function sessaoAtual(storage: StorageLike): Promise<UsuarioPublico | null> {
+/** Usuário da sessão vigente (cookie conferido no servidor), ou null. */
+export async function sessaoAtual(): Promise<UsuarioPublico | null> {
   try {
-    const bruto = storage.getItem(CHAVE_SESSAO);
-    if (!bruto) return null;
-    const sessao = JSON.parse(bruto) as {
-      usuarioId: string; token: string; tokenHash: string; expiraEm: number;
-    };
-    if (!sessao.token || Date.now() > sessao.expiraEm) return null;
-    if ((await hashToken(sessao.token)) !== sessao.tokenHash) return null;
-    const conta = lerContas(storage).find((c) => c.id === sessao.usuarioId);
-    if (!conta) return null;
-    return { id: conta.id, nomeRestaurante: conta.nomeRestaurante, email: conta.email };
+    const { ok, corpo } = await chamarApi<{ usuario: UsuarioApi | null }>("auth/eu", "GET");
+    return ok && corpo.usuario ? paraPublico(corpo.usuario) : null;
   } catch {
     return null;
   }
 }
 
-export function sairConta(storage: StorageLike): void {
-  storage.removeItem(CHAVE_SESSAO);
+/** Encerra a sessão no servidor (cardápio continua guardado na conta). */
+export async function sairConta(): Promise<void> {
+  try { await chamarApi("auth/sair", "POST", {}); } catch { /* sessão expira sozinha */ }
+}
+
+/**
+ * Migração do aparelho: dados legados (localStorage, pré-banco) da
+ * conta com este e-mail (ou o pedido pré-auth), pra subir pro banco
+ * na primeira entrada. Apaga as chaves legadas depois de coletar.
+ */
+export function coletarDadosLegados(storage: StorageLike, email: string): unknown {
+  try {
+    const bruto = storage.getItem("sabor-brasa-contas-v1");
+    const contas = bruto ? (JSON.parse(bruto) as unknown) : [];
+    let achados: unknown = null;
+    if (Array.isArray(contas)) {
+      for (const c of contas as { id?: unknown; email?: unknown }[]) {
+        if (typeof c?.id !== "string") continue;
+        const chave = `sabor-brasa-dados-v1:${c.id}`;
+        if (typeof c.email === "string" && c.email.trim().toLowerCase() === email.trim().toLowerCase()) {
+          const dados = storage.getItem(chave);
+          if (dados) { try { achados = JSON.parse(dados); } catch { achados = null; } }
+        }
+        storage.removeItem(chave);
+      }
+    }
+    storage.removeItem("sabor-brasa-contas-v1");
+    storage.removeItem("sabor-brasa-sessao-v1");
+    if (!achados) {
+      const legado = storage.getItem("sabor-brasa-pedido-demo");
+      if (legado) {
+        try { achados = { pedido: JSON.parse(legado) }; } catch { achados = null; }
+      }
+    }
+    storage.removeItem("sabor-brasa-pedido-demo");
+    return achados;
+  } catch {
+    return null;
+  }
 }
 
 export function dadosIniciais(nomeRestaurante: string): DadosRestaurante {
@@ -215,33 +209,37 @@ export function dadosIniciais(nomeRestaurante: string): DadosRestaurante {
   };
 }
 
-export function carregarDados(
-  storage: StorageLike,
+/** Saneia dados vindos do banco/legado: campo quebrado cai no padrão. */
+export function sanearDados(
+  bruto: unknown,
   usuario: UsuarioPublico,
 ): DadosRestaurante {
   try {
-    const bruto = storage.getItem(chaveDados(usuario.id));
-    if (!bruto) return dadosIniciais(usuario.nomeRestaurante);
-    const dados = JSON.parse(bruto) as Partial<DadosRestaurante>;
+    if (!bruto || typeof bruto !== "object") return dadosIniciais(usuario.nomeRestaurante);
+    const dados = bruto as Partial<DadosRestaurante>;
     const base = dadosIniciais(usuario.nomeRestaurante);
+    // Prato quebrado no storage é descartado (avaliacao/preco faltando
+    // derrubava a tela no toFixed); pedido passa pelo saneador.
+    const pratos = Array.isArray(dados.pratos)
+      ? dados.pratos.filter((x): x is Prato =>
+          typeof x === "object" && x !== null &&
+          typeof x.id === "string" && typeof x.nome === "string" &&
+          typeof x.categoria === "string" && typeof x.descricao === "string" &&
+          Number.isFinite(x.preco) && Number.isFinite(x.avaliacao) &&
+          Number.isFinite(x.tempoPreparoMin) &&
+          typeof x.picante === "number" && x.picante >= 0 && x.picante <= 3)
+      : base.pratos;
+    const pessoas = Math.floor(dados.pessoas ?? 2);
     return {
-      nomeRestaurante: dados.nomeRestaurante || base.nomeRestaurante,
-      urlBase: dados.urlBase || base.urlBase,
-      mesa: Math.max(1, Math.floor(dados.mesa ?? base.mesa)),
-      pratos: Array.isArray(dados.pratos) ? dados.pratos : base.pratos,
-      pedido: Array.isArray(dados.pedido) ? dados.pedido : [],
+      nomeRestaurante: typeof dados.nomeRestaurante === "string" && dados.nomeRestaurante ? dados.nomeRestaurante : base.nomeRestaurante,
+      urlBase: typeof dados.urlBase === "string" && dados.urlBase ? dados.urlBase : base.urlBase,
+      mesa: mesaSaneada(dados.mesa ?? base.mesa),
+      pratos,
+      pedido: desserializarPedido(JSON.stringify(dados.pedido ?? []), pratos),
       incluirTaxa: dados.incluirTaxa ?? true,
-      pessoas: Math.max(1, Math.floor(dados.pessoas ?? 2)),
+      pessoas: Number.isFinite(pessoas) ? Math.min(50, Math.max(1, pessoas)) : 2,
     };
   } catch {
     return dadosIniciais(usuario.nomeRestaurante);
   }
-}
-
-export function salvarDados(
-  storage: StorageLike,
-  usuarioId: string,
-  dados: DadosRestaurante,
-): void {
-  storage.setItem(chaveDados(usuarioId), JSON.stringify(dados));
 }

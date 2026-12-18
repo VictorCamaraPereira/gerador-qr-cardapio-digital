@@ -1,1 +1,28 @@
-{"name": "gerador-qr-cardapio-digital", "private": true, "version": "1.0.0", "type": "module", "description": "Gerador de QR Code e cardápio digital em Vue 3 + TypeScript: cardápio por categorias, filtros, pedido da mesa, taxa de serviço, dividir conta e QR pra imprimir. Dados fictícios.", "scripts": {"dev": "vite", "build": "vue-tsc -b && vite build", "preview": "vite preview", "test": "vitest run", "typecheck": "vue-tsc -b"}, "dependencies": {"qrcode": "^1.5.4", "vue": "^3.5.0"}, "devDependencies": {"@types/node": "^24.0.0", "@types/qrcode": "^1.5.5", "@vitejs/plugin-vue": "^6.0.0", "typescript": "~5.9.0", "vite": "^8.4.3", "vitest": "^5.1.2", "vue-tsc": "^3.0.0"}}
+{
+  "name": "gerador-qr-cardapio-digital",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Gerador de QR Code e cardápio digital em Vue 3 + TypeScript: cardápio por categorias, filtros, pedido da mesa, taxa de serviço, dividir conta e QR pra imprimir. Dados fictícios.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc -b && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "vue-tsc -b"
+  },
+  "dependencies": {
+    "@vercel/blob": "^3.0.0",
+    "qrcode": "^1.5.4",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/qrcode": "^1.5.5",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "typescript": "~5.9.0",
+    "vite": "^8.4.3",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.0.0"
+  }
+}

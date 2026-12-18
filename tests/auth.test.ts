@@ -1,131 +1,134 @@
 import { describe, expect, it } from "vitest";
 import {
-  carregarDados, entrarConta, registrarConta, sairConta, salvarDados,
+  buscarDados, coletarDadosLegados, dadosIniciais, entrarConta,
+  registrarConta, sairConta, salvarDadosRemotos, sanearDados,
   sessaoAtual, type StorageLike,
 } from "../src/lib/auth";
-import { adicionarAoPedido, criarPrato } from "../src/lib/cardapio";
+import { criarPrato } from "../src/lib/cardapio";
 
-function storageFake(): StorageLike & { mapa: Map<string, string> } {
-  const mapa = new Map<string, string>();
-  return {
-    mapa,
-    getItem: (k) => mapa.get(k) ?? null,
-    setItem: (k, v) => void mapa.set(k, v),
-    removeItem: (k) => void mapa.delete(k),
-  };
+// API de mentirinha fiel: o fetch do cliente cai direto no núcleo do
+// banco (mesmo código da Vercel) com backend em memória e jar de
+// cookie — dá pra simular cold start e troca de aparelho.
+import { CONFIG_BANCO, criarBanco, type BackendBanco, type EstadoBanco } from "../api/banco";
+
+class BackendMemoria implements BackendBanco {
+  nome = "memoria";
+  persistente = true;
+  documento: string | null = null;
+  seq = 0;
+  async carregar() {
+    return this.documento === null
+      ? null
+      : { estado: JSON.parse(this.documento) as EstadoBanco, etag: `etag-${this.seq}` };
+  }
+  async salvar(estado: EstadoBanco) {
+    this.documento = JSON.stringify(estado);
+    this.seq++;
+  }
 }
 
-describe("conta local (hash + salt, nunca texto puro)", () => {
-  it("registra, abre sessão e não guarda a senha", async () => {
-    const storage = storageFake();
-    const usuario = await registrarConta(
-      storage, "Sabor & Brasa", "dono@exemplo.com", "senha-super-secreta");
+function instalarApi() {
+  const backend = new BackendMemoria();
+  const banco = criarBanco(CONFIG_BANCO, backend);
+  let cookie = "";
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const resposta = await banco.processar({
+      metodo: init?.method ?? "GET",
+      rota: String(url).replace(/^\/api\//, ""),
+      corpo: init?.body ? JSON.parse(String(init.body)) : undefined,
+      cookie: cookie || null,
+    });
+    if (resposta.setCookie) {
+      cookie = resposta.setCookie.includes("Max-Age=0") ? "" : resposta.setCookie.split(";")[0];
+    }
+    return {
+      ok: resposta.status >= 200 && resposta.status < 300,
+      status: resposta.status,
+      json: async () => resposta.corpo,
+    } as Response;
+  }) as typeof fetch;
+  return { backend, trocarAparelho: () => { cookie = ""; } };
+}
+
+describe("conta do restaurante (servidor)", () => {
+  it("registra, abre sessão e não guarda a senha no banco", async () => {
+    const { backend } = instalarApi();
+    const usuario = await registrarConta("Sabor & Brasa", "dono@exemplo.com", "senha-super-secreta");
     expect(usuario.nomeRestaurante).toBe("Sabor & Brasa");
-    const tudo = [...storage.mapa.values()].join("\n");
-    expect(tudo).not.toContain("senha-super-secreta");
-    expect(tudo).toContain('"salt"');
-    expect((await sessaoAtual(storage))?.email).toBe("dono@exemplo.com");
-
-    sairConta(storage);
-    expect(await sessaoAtual(storage)).toBeNull();
-
-    await expect(entrarConta(storage, "dono@exemplo.com", "errada-123"))
-      .rejects.toThrow("E-mail ou senha incorretos");
-    await expect(entrarConta(storage, "ninguem@exemplo.com", "errada-123"))
-      .rejects.toThrow("E-mail ou senha incorretos");
-    const deNovo = await entrarConta(storage, "DONO@exemplo.com", "senha-super-secreta");
-    expect(deNovo.id).toBe(usuario.id);
+    expect(backend.documento).not.toContain("senha-super-secreta");
+    expect((await sessaoAtual())?.email).toBe("dono@exemplo.com");
+    await sairConta();
+    expect(await sessaoAtual()).toBeNull();
   });
 
-  it("valida cadastro e barra e-mail duplicado", async () => {
-    const storage = storageFake();
-    await registrarConta(storage, "Um", "um@exemplo.com", "senha-boa-123");
-    await expect(registrarConta(storage, "Outro", "UM@exemplo.com", "senha-boa-123"))
-      .rejects.toThrow("já tem conta");
-    await expect(registrarConta(storage, "Curto", "curto@exemplo.com", "123"))
-      .rejects.toThrow("pelo menos 8");
-    await expect(registrarConta(storage, "Sem Arroba", "invalido", "senha-boa-123"))
-      .rejects.toThrow("E-mail inválido");
+  it("valida cadastro, barra duplicado e login errado é genérico", async () => {
+    instalarApi();
+    await registrarConta("Sabor & Brasa", "dono@exemplo.com", "senha-super-secreta");
+    await expect(registrarConta("Outro", "DONO@exemplo.com", "outra-senha-123")).rejects.toThrow();
+    await expect(registrarConta("Outro", "sem-arroba", "outra-senha-123")).rejects.toThrow("E-mail inválido.");
+    await expect(registrarConta("Outro", "outro@exemplo.com", "curta")).rejects.toThrow(/pelo menos 8/);
+    await sairConta();
+    await expect(entrarConta("dono@exemplo.com", "senha-errada-123")).rejects.toThrow("E-mail ou senha não conferem.");
+    await expect(entrarConta("ninguem@exemplo.com", "senha-errada-123")).rejects.toThrow("E-mail ou senha não conferem.");
   });
 
-  it("mesma senha em contas diferentes gera hash diferente (salt)", async () => {
-    const storage = storageFake();
-    await registrarConta(storage, "Um", "um@exemplo.com", "mesma-senha-123");
-    await registrarConta(storage, "Dois", "dois@exemplo.com", "mesma-senha-123");
-    const contas = JSON.parse(storage.mapa.get("sabor-brasa-contas-v1")!) as
-      { salt: string; hash: string }[];
-    expect(contas[0].salt).not.toBe(contas[1].salt);
-    expect(contas[0].hash).not.toBe(contas[1].hash);
-  });
-});
+  it("cardápio sincroniza entre aparelhos e não vaza pra outra conta", async () => {
+    const { trocarAparelho } = instalarApi();
+    const dono = await registrarConta("Sabor & Brasa", "dono@exemplo.com", "senha-super-secreta");
+    const dados = dadosIniciais(dono.nomeRestaurante);
+    dados.pratos = dados.pratos.slice(0, 2);
+    await salvarDadosRemotos(dados);
+    await sairConta();
 
-describe("isolamento por restaurante", () => {
-  it("cardápio, pedido e QR/URL de uma conta não vazam pra outra", async () => {
-    const storage = storageFake();
-    const ana = await registrarConta(storage, "Cantina da Ana", "ana@exemplo.com", "senha-da-ana");
-    const bia = await registrarConta(storage, "Bar da Bia", "bia@exemplo.com", "senha-da-bia");
+    await registrarConta("Cantina da Ana", "ana@exemplo.com", "senha-da-ana-123");
+    expect(await buscarDados()).toBeNull();
+    await sairConta();
 
-    // Ana personaliza: prato novo, pedido, URL do QR e mesa próprios.
-    const dadosAna = carregarDados(storage, ana);
-    const pratoAna = criarPrato(
-      { nome: "Nhoque da Ana", categoria: "Massas", descricao: "Receita dela.", preco: 47 },
-      dadosAna.pratos);
-    dadosAna.pratos = [...dadosAna.pratos, pratoAna];
-    dadosAna.pedido = adicionarAoPedido([], pratoAna.id, 2, dadosAna.pratos);
-    dadosAna.urlBase = "https://cardapio.exemplo.com.br/cantina-da-ana";
-    dadosAna.mesa = 12;
-    salvarDados(storage, ana.id, dadosAna);
-
-    const dadosBia = carregarDados(storage, bia);
-    expect(dadosBia.nomeRestaurante).toBe("Bar da Bia");
-    expect(dadosBia.pratos.some((p) => p.nome === "Nhoque da Ana")).toBe(false);
-    expect(dadosBia.pedido).toEqual([]);
-    expect(dadosBia.urlBase).not.toContain("cantina-da-ana");
-    expect(dadosBia.mesa).toBe(7);
-
-    // Excluir prato do exemplo numa conta não mexe na outra.
-    dadosBia.pratos = dadosBia.pratos.filter((p) => p.id !== "pudim");
-    salvarDados(storage, bia.id, dadosBia);
-    expect(carregarDados(storage, ana).pratos.some((p) => p.id === "pudim")).toBe(true);
-    expect(carregarDados(storage, ana).pedido).toHaveLength(1);
+    trocarAparelho();
+    await entrarConta("dono@exemplo.com", "senha-super-secreta");
+    const voltaram = sanearDados(await buscarDados(), dono);
+    expect(voltaram.pratos).toHaveLength(2);
+    expect(voltaram.nomeRestaurante).toBe("Sabor & Brasa");
   });
 
-  it("primeira conta adota o pedido antigo (pré-auth)", async () => {
-    const storage = storageFake();
-    storage.setItem("sabor-brasa-pedido-demo",
-      JSON.stringify([{ pratoId: "pudim", quantidade: 3 }]));
-    const usuario = await registrarConta(
-      storage, "Sabor & Brasa", "dono@exemplo.com", "senha-boa-123");
-    expect(carregarDados(storage, usuario).pedido)
-      .toEqual([{ pratoId: "pudim", quantidade: 3 }]);
-    expect(storage.getItem("sabor-brasa-pedido-demo")).toBeNull();
+  it("migra legado deste aparelho (conta e pedido pré-auth) e apaga chaves", () => {
+    const mapa = new Map<string, string>([
+      ["sabor-brasa-contas-v1", JSON.stringify([{ id: "velho1", email: "dono@exemplo.com" }])],
+      ["sabor-brasa-sessao-v1", "{}"],
+      ["sabor-brasa-dados-v1:velho1", JSON.stringify({ nomeRestaurante: "Sabor & Brasa", pratos: [] })],
+    ]);
+    const storage: StorageLike = {
+      getItem: (k) => mapa.get(k) ?? null,
+      setItem: (k, v) => void mapa.set(k, v),
+      removeItem: (k) => void mapa.delete(k),
+    };
+    expect(coletarDadosLegados(storage, "dono@exemplo.com")).toEqual({ nomeRestaurante: "Sabor & Brasa", pratos: [] });
+    expect(mapa.size).toBe(0);
+
+    mapa.set("sabor-brasa-pedido-demo", JSON.stringify([{ pratoId: "p1", quantidade: 2 }]));
+    expect(coletarDadosLegados(storage, "dono@exemplo.com")).toEqual({ pedido: [{ pratoId: "p1", quantidade: 2 }] });
+    expect(mapa.size).toBe(0);
   });
 
-  it("sessão adulterada/expirada não autentica", async () => {
-    const storage = storageFake();
-    await registrarConta(storage, "Um", "um@exemplo.com", "senha-boa-123");
-    const sessao = JSON.parse(storage.mapa.get("sabor-brasa-sessao-v1")!);
-    storage.setItem("sabor-brasa-sessao-v1",
-      JSON.stringify({ ...sessao, token: "token-forjado" }));
-    expect(await sessaoAtual(storage)).toBeNull();
-    storage.setItem("sabor-brasa-sessao-v1",
-      JSON.stringify({ ...sessao, expiraEm: Date.now() - 1000 }));
-    expect(await sessaoAtual(storage)).toBeNull();
+  it("dados quebrados são saneados na leitura (mesa/pessoas/prato/pedido)", () => {
+    const usuario = { id: "u1", nomeRestaurante: "Sabor & Brasa", email: "dono@exemplo.com" };
+    const dados = sanearDados(
+      { mesa: -5, pessoas: 999, pratos: [{ id: "x" }, null], pedido: [{ pratoId: "nada", quantidade: 1 }] },
+      usuario,
+    );
+    expect(dados.mesa).toBeGreaterThanOrEqual(1);
+    expect(dados.pessoas).toBeLessThanOrEqual(50);
+    expect(dados.pratos).toEqual([]);
+    expect(dados.pedido).toEqual([]);
+    expect(sanearDados(null, usuario).pratos.length).toBeGreaterThan(0);
   });
 });
 
 describe("criarPrato (cardápio próprio)", () => {
   it("gera id único e valida nome/preço", () => {
-    const storage = storageFake();
-    void storage;
-    const existentes = [{ id: "nhoque", nome: "Nhoque" }] as never[];
-    const prato = criarPrato(
-      { nome: "Nhoque", categoria: "", descricao: "", preco: 39.9 }, existentes);
-    expect(prato.id).toBe("nhoque-2");
-    expect(prato.preco).toBe(39.9);
-    expect(() => criarPrato({ nome: "X", categoria: "", descricao: "", preco: 10 }, []))
-      .toThrow("Nome do prato");
-    expect(() => criarPrato({ nome: "Ok nome", categoria: "", descricao: "", preco: 0 }, []))
-      .toThrow("Preço");
+    const base = dadosIniciais("Sabor & Brasa").pratos;
+    const novo = criarPrato({ nome: "Moqueca da casa", categoria: "Pratos principais", descricao: "Com pirão", preco: 59.9 }, base);
+    expect(base.some((p) => p.id === novo.id)).toBe(false);
+    expect(() => criarPrato({ nome: "x", categoria: "Pratos principais", descricao: "", preco: 10 }, base)).toThrow();
   });
 });

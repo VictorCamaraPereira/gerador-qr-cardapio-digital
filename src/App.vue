@@ -9,12 +9,14 @@ import {
   type ItemPedido, type Prato,
 } from "./lib/cardapio";
 import {
-  carregarDados, entrarConta, registrarConta, sairConta, salvarDados,
-  sessaoAtual, type UsuarioPublico,
+  agendarSalvarDados, buscarDados, coletarDadosLegados, entrarConta,
+  flushSalvarDados, registrarConta, sairConta, sanearDados, sessaoAtual,
+  type DadosRestaurante, type UsuarioPublico,
 } from "./lib/auth";
 
-// Conta do restaurante: sem login, sem cardápio. Cada conta tem o
-// próprio cardápio, pedido e QR (namespace no navegador).
+// Conta do restaurante no servidor: sem login, sem cardápio. Cada
+// conta tem o próprio cardápio, pedido e QR, sincronizados entre
+// aparelhos (banco em Blob privado).
 const usuario = ref<UsuarioPublico | null>(null);
 const carregandoSessao = ref(true);
 const modoAuth = ref<"entrar" | "criar">("entrar");
@@ -65,35 +67,49 @@ const urlDaMesa = computed(() => (validacaoUrl.value.valida ? montarUrlDaMesa(ur
 const qtdNoPedido = (id: string) => pedido.value.find((i) => i.pratoId === id)?.quantidade ?? 0;
 
 async function gerarQrs() {
-  if (urlDaMesa.value) {
-    qrImagem.value = await QRCode.toDataURL(urlDaMesa.value, { width: 360, margin: 2, color: { dark: "#3d0a18", light: "#fffaf0" } });
-  } else {
+  // QR tem limite de tamanho: URL/pedido gigante faz a lib lançar.
+  // Sem o try, era rejeição solta e QR velho na tela sem aviso.
+  try {
+    qrImagem.value = urlDaMesa.value
+      ? await QRCode.toDataURL(urlDaMesa.value, { width: 360, margin: 2, color: { dark: "#3d0a18", light: "#fffaf0" } })
+      : "";
+  } catch {
     qrImagem.value = "";
+    avisoCopia.value = "URL longa demais pra virar QR Code — encurta aí, mano.";
   }
-  if (pedido.value.length > 0) {
-    qrPedidoImagem.value = await QRCode.toDataURL(
-      textoDoPedidoParaQr(pedido.value, mesa.value, incluirTaxa.value, pratos.value, nomeRestaurante.value),
-      { width: 300, margin: 2, color: { dark: "#3d0a18", light: "#fffaf0" } },
-    );
-  } else {
+  try {
+    qrPedidoImagem.value = pedido.value.length > 0
+      ? await QRCode.toDataURL(
+          textoDoPedidoParaQr(pedido.value, mesa.value, incluirTaxa.value, pratos.value, nomeRestaurante.value),
+          { width: 300, margin: 2, color: { dark: "#3d0a18", light: "#fffaf0" } },
+        )
+      : "";
+  } catch {
     qrPedidoImagem.value = "";
   }
 }
 
 watch([urlDaMesa, pedido, mesa, incluirTaxa, pratos], () => { void gerarQrs(); }, { deep: true });
-// Persistência namespaced: salva só no namespace da conta logada.
+// Persistência na conta: toda mudança salva no banco (debounce).
+const carregadoPara = ref<string | null>(null);
 watch([pratos, pedido, urlBase, mesa, incluirTaxa, pessoas, nomeRestaurante], () => {
-  if (!usuario.value) return;
-  salvarDados(localStorage, usuario.value.id, {
+  if (!usuario.value || carregadoPara.value !== usuario.value.id) return;
+  const dados: DadosRestaurante = {
     nomeRestaurante: nomeRestaurante.value,
     urlBase: urlBase.value, mesa: mesa.value, pratos: pratos.value,
     pedido: pedido.value, incluirTaxa: incluirTaxa.value,
     pessoas: pessoas.value,
-  });
+  };
+  agendarSalvarDados(dados);
 }, { deep: true });
 
-function aplicarDados(u: UsuarioPublico) {
-  const dados = carregarDados(localStorage, u);
+async function aplicarDados(u: UsuarioPublico) {
+  // Dados da conta no banco; conta nova começa com o cardápio de
+  // exemplo, e dados legados deste aparelho sobem na primeira entrada.
+  const legado = coletarDadosLegados(localStorage, u.email);
+  let remoto: unknown = null;
+  try { remoto = await buscarDados<unknown>(); } catch { remoto = null; }
+  const dados = sanearDados(remoto ?? legado, u);
   nomeRestaurante.value = dados.nomeRestaurante;
   pratos.value = dados.pratos;
   pedido.value = dados.pedido;
@@ -104,6 +120,7 @@ function aplicarDados(u: UsuarioPublico) {
   const mesaDaUrl = Number(new URLSearchParams(location.search).get("mesa"));
   if (mesaDaUrl >= 1) mesa.value = Math.floor(mesaDaUrl);
   usuario.value = u;
+  carregadoPara.value = u.id;
   void gerarQrs();
 }
 
@@ -112,10 +129,10 @@ async function enviarAuth() {
   authEnviando.value = true;
   try {
     const u = modoAuth.value === "criar"
-      ? await registrarConta(localStorage, authNome.value, authEmail.value, authSenha.value)
-      : await entrarConta(localStorage, authEmail.value, authSenha.value);
+      ? await registrarConta(authNome.value, authEmail.value, authSenha.value)
+      : await entrarConta(authEmail.value, authSenha.value);
     authSenha.value = "";
-    aplicarDados(u);
+    await aplicarDados(u);
   } catch (e) {
     authErro.value = e instanceof Error ? e.message : "Não deu pra entrar.";
   } finally {
@@ -123,9 +140,11 @@ async function enviarAuth() {
   }
 }
 
-function sair() {
-  sairConta(localStorage);
+async function sair() {
+  try { await flushSalvarDados(); } catch { /* sai mesmo assim */ }
+  await sairConta();
   usuario.value = null;
+  carregadoPara.value = null;
   pratos.value = [];
   pedido.value = [];
   qrImagem.value = "";
@@ -153,8 +172,8 @@ function removerPrato(id: string) {
 }
 
 onMounted(async () => {
-  const u = await sessaoAtual(localStorage);
-  if (u) aplicarDados(u);
+  const u = await sessaoAtual();
+  if (u) await aplicarDados(u);
   carregandoSessao.value = false;
 });
 
@@ -214,7 +233,7 @@ function imprimirCardapio() {
             {{ authEnviando ? "Conferindo…" : modoAuth === "criar" ? "Criar conta e entrar" : "Entrar" }}
           </button>
         </form>
-        <p class="nota-demo">Conta local neste navegador (senha com hash + salt, sem serviço externo). Demonstração: pratos e preços fictícios.</p>
+        <p class="nota-demo">Conta no servidor: cardápio e pedido sincronizam entre celular e PC (senha só como hash com salt). Demonstração: pratos e preços fictícios.</p>
       </div>
     </section>
 
@@ -222,7 +241,7 @@ function imprimirCardapio() {
     <header class="capa">
       <div class="moldura">
         <p class="capa-desde">✦ CARDÁPIO DIGITAL · DEMONSTRAÇÃO ✦</p>
-        <h1>{{ RESTAURANTE.nome }}</h1>
+        <h1>{{ nomeRestaurante }}</h1>
         <p class="capa-slogan">{{ RESTAURANTE.slogan }}</p>
         <div class="ornamento" aria-hidden>— ❦ —</div>
         <p class="capa-info">📍 {{ RESTAURANTE.endereco }}<br />🕐 {{ RESTAURANTE.horario }}</p>
@@ -293,7 +312,7 @@ function imprimirCardapio() {
           </label>
           <p :class="['validacao', validacaoUrl.valida ? 'ok' : 'erro']">{{ validacaoUrl.mensagem }}</p>
           <label>Número da mesa
-            <input v-model.number="mesa" type="number" min="1" max="999" />
+            <input v-model.number="mesa" type="number" min="1" max="999" @change="mesa = Math.min(999, Math.max(1, Math.floor(mesa) || 1))" />
           </label>
           <div v-if="qrImagem" class="qr-placa">
             <p class="qr-mesa">MESA {{ mesa }}</p>
@@ -352,7 +371,7 @@ function imprimirCardapio() {
             </div>
             <label>Dividir entre
               <span class="dividir">
-                <input v-model.number="pessoas" type="number" min="1" max="50" /> pessoas
+                <input v-model.number="pessoas" type="number" min="1" max="50" @change="pessoas = Math.min(50, Math.max(1, Math.floor(pessoas) || 1))" /> pessoas
                 <strong>= {{ formatarBRL(resumo.porPessoa) }} pra cada</strong>
               </span>
             </label>

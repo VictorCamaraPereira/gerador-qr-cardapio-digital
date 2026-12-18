@@ -175,3 +175,5 @@ footer { text-align: center; padding: 0 1rem 2.5rem; color: var(--tinta-suave); 
   border: 0; background: transparent; color: #b23a2e;
   font-size: 0.82rem; font-style: italic; text-decoration: underline;
 }
+
+@media (max-width: 960px) { input, select, textarea { font-size: 16px; } }

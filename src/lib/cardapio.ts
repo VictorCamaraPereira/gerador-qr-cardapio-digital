@@ -106,16 +106,23 @@ export function selosDoPrato(prato: Prato): string[] {
 
 // ---------- Pedido da mesa ----------
 
+const QTD_MAX = 999;
+function qtdSaneada(quantidade: number): number {
+  return Number.isFinite(quantidade) ? Math.min(QTD_MAX, Math.floor(quantidade)) : 0;
+}
+
 export function adicionarAoPedido(pedido: ItemPedido[], pratoId: string, quantidade = 1, pratos: Prato[] = PRATOS): ItemPedido[] {
+  quantidade = qtdSaneada(quantidade);
   if (quantidade <= 0 || !buscarPrato(pratoId, pratos)) return pedido;
   const existente = pedido.find((i) => i.pratoId === pratoId);
   if (existente) {
-    return pedido.map((i) => (i.pratoId === pratoId ? { ...i, quantidade: i.quantidade + quantidade } : i));
+    return pedido.map((i) => (i.pratoId === pratoId ? { ...i, quantidade: Math.min(QTD_MAX, i.quantidade + quantidade) } : i));
   }
   return [...pedido, { pratoId, quantidade }];
 }
 
 export function definirQuantidadePedido(pedido: ItemPedido[], pratoId: string, quantidade: number, pratos: Prato[] = PRATOS): ItemPedido[] {
+  quantidade = qtdSaneada(quantidade);
   if (quantidade <= 0) return pedido.filter((i) => i.pratoId !== pratoId);
   if (pedido.some((i) => i.pratoId === pratoId)) {
     return pedido.map((i) => (i.pratoId === pratoId ? { ...i, quantidade } : i));
@@ -142,6 +149,8 @@ export function criarPrato(novo: NovoPrato, existentes: Prato[]): Prato {
   if (!Number.isFinite(novo.preco) || novo.preco <= 0 || novo.preco > 100000) {
     throw new Error("Preço precisa ser maior que zero.");
   }
+  if (categoria.length > 40) throw new Error("Categoria longa demais (máx. 40 caracteres).");
+  if (novo.descricao.trim().length > 160) throw new Error("Descrição longa demais (máx. 160 caracteres).");
   const base = normalizarTexto(nome).replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "prato";
   let id = base;
   let n = 2;
@@ -178,7 +187,8 @@ export function resumirConta(
   }, 0));
   const taxaServico = opcoes.incluirTaxaServico ? arredondar((subtotal * RESTAURANTE.taxaServicoPercentual) / 100) : 0;
   const total = arredondar(subtotal + taxaServico);
-  const pessoas = Math.max(1, Math.floor(opcoes.pessoas ?? 1));
+  const pessoasBrutas = Math.floor(opcoes.pessoas ?? 1);
+  const pessoas = Number.isFinite(pessoasBrutas) ? Math.min(50, Math.max(1, pessoasBrutas)) : 1;
   return {
     subtotal,
     taxaServico,
@@ -206,6 +216,10 @@ export function validarUrlCardapio(url: string): { valida: boolean; mensagem: st
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return { valida: false, mensagem: "A URL precisa começar com https:// (ou http://)." };
     }
+    if (parsed.username || parsed.password) {
+      return { valida: false, mensagem: "URL com usuário/senha não vai pro QR (vazaria pra quem escanear)." };
+    }
+    if (texto.length > 2048) return { valida: false, mensagem: "URL longa demais pro QR Code." };
     if (!parsed.hostname.includes(".")) return { valida: false, mensagem: "Domínio parece incompleto." };
     return { valida: true, mensagem: "URL pronta pra virar QR Code." };
   } catch {
@@ -213,15 +227,21 @@ export function validarUrlCardapio(url: string): { valida: boolean; mensagem: st
   }
 }
 
+/** Mesa sempre inteira entre 1 e 999 (campo vazio/NaN vira 1, nunca "mesa=NaN"). */
+export function mesaSaneada(mesa: number): number {
+  const n = Math.floor(mesa);
+  return Number.isFinite(n) ? Math.min(999, Math.max(1, n)) : 1;
+}
+
 export function montarUrlDaMesa(urlBase: string, mesa: number): string {
   const parsed = new URL(urlBase.trim());
-  parsed.searchParams.set("mesa", String(Math.max(1, Math.floor(mesa))));
+  parsed.searchParams.set("mesa", String(mesaSaneada(mesa)));
   return parsed.toString();
 }
 
 export function textoDoPedidoParaQr(pedido: ItemPedido[], mesa: number, incluirTaxaServico = true, pratos: Prato[] = PRATOS, nomeRestaurante: string = RESTAURANTE.nome): string {
   const resumo = resumirConta(pedido, { incluirTaxaServico }, pratos);
-  const linhas = [`${nomeRestaurante} — Mesa ${Math.max(1, Math.floor(mesa))}`, ""];
+  const linhas = [`${nomeRestaurante} — Mesa ${mesaSaneada(mesa)}`, ""];
   for (const item of pedido) {
     const prato = buscarPrato(item.pratoId, pratos);
     if (prato) linhas.push(`${item.quantidade}x ${prato.nome} — ${formatarBRL(prato.preco * item.quantidade)}`);
@@ -233,7 +253,7 @@ export function textoDoPedidoParaQr(pedido: ItemPedido[], mesa: number, incluirT
 }
 
 export function nomeArquivoQr(mesa: number): string {
-  return `qr-cardapio-mesa-${Math.max(1, Math.floor(mesa))}.png`;
+  return `qr-cardapio-mesa-${mesaSaneada(mesa)}.png`;
 }
 
 // ---------- Formatação / persistência ----------
@@ -251,10 +271,16 @@ export function desserializarPedido(json: string | null, pratos: Prato[] = PRATO
   try {
     const dados = JSON.parse(json) as unknown;
     if (!Array.isArray(dados)) return [];
-    return dados
-      .filter((i): i is ItemPedido => typeof i === "object" && i !== null && typeof (i as ItemPedido).pratoId === "string" && typeof (i as ItemPedido).quantidade === "number")
-      .filter((i) => buscarPrato(i.pratoId, pratos) !== undefined && Math.floor(i.quantidade) > 0)
-      .map((i) => ({ pratoId: i.pratoId, quantidade: Math.floor(i.quantidade) }));
+    const porPrato = new Map<string, number>();
+    for (const i of dados) {
+      if (typeof i !== "object" || i === null) continue;
+      const item = i as ItemPedido;
+      if (typeof item.pratoId !== "string" || typeof item.quantidade !== "number") continue;
+      if (!buscarPrato(item.pratoId, pratos)) continue;
+      const qtd = qtdSaneada(item.quantidade);
+      if (qtd > 0) porPrato.set(item.pratoId, Math.min(QTD_MAX, (porPrato.get(item.pratoId) ?? 0) + qtd));
+    }
+    return [...porPrato.entries()].map(([pratoId, quantidade]) => ({ pratoId, quantidade }));
   } catch {
     return [];
   }

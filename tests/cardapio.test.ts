@@ -147,3 +147,29 @@ describe("formatação e persistência", () => {
     ]))).toEqual([{ pratoId: "suco-laranja", quantidade: 1 }]);
   });
 });
+
+describe("regressões QA 18/12", () => {
+  it("mesa NaN/negativa/gigante nunca vaza pra URL nem pro arquivo", () => {
+    expect(montarUrlDaMesa("https://exemplo.com/cardapio", Number.NaN)).toContain("mesa=1");
+    expect(montarUrlDaMesa("https://exemplo.com/cardapio", -5)).toContain("mesa=1");
+    expect(montarUrlDaMesa("https://exemplo.com/cardapio", 100000)).toContain("mesa=999");
+    expect(nomeArquivoQr(Number.NaN)).toBe("qr-cardapio-mesa-1.png");
+  });
+  it("pessoas NaN/infinito não quebra a divisão da conta", () => {
+    const pedido = [{ pratoId: "pudim", quantidade: 1 }];
+    expect(resumirConta(pedido, { pessoas: Number.NaN }).porPessoa).toBe(18);
+    expect(resumirConta(pedido, { pessoas: Number.POSITIVE_INFINITY }).porPessoa).toBe(18);
+  });
+  it("quantidade fracionada/infinita é saneada", () => {
+    expect(adicionarAoPedido([], "pudim", 1.5)).toEqual([{ pratoId: "pudim", quantidade: 1 }]);
+    expect(adicionarAoPedido([], "pudim", Number.POSITIVE_INFINITY)).toEqual([]);
+  });
+  it("URL com senha embutida não vai pro QR", () => {
+    expect(validarUrlCardapio("https://user:senha123@exemplo.com/cardapio").valida).toBe(false);
+  });
+  it("pedido salvo com item duplicado é fundido", () => {
+    expect(desserializarPedido(JSON.stringify([
+      { pratoId: "pudim", quantidade: 1 }, { pratoId: "pudim", quantidade: 2 },
+    ]))).toEqual([{ pratoId: "pudim", quantidade: 3 }]);
+  });
+});
